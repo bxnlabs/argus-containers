@@ -4,7 +4,7 @@
 # profile: the published image. No user and no HOME: a profile adds its own
 # user, because Argus runs the agent as the host's uid and gid.
 ############################
-FROM ubuntu:26.04@sha256:2431ef40ba297198424288808116592542a461063c4abe97e2bbe048582b8d49 AS profile
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS profile
 
 LABEL org.opencontainers.image.source=https://github.com/bxnlabs/argus-containers
 
