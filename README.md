@@ -86,7 +86,7 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     sysctls:
-      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.all.disable_ipv6: 0   # Tailscale Services need it; see Networking
       net.ipv4.conf.all.src_valid_mark: 1
     ports:
       - "127.0.0.1:10551:1055"   # tailnet proxy for host-side sessions; one port per profile
@@ -201,6 +201,8 @@ Pin the profile's `FROM` to the digest of an earlier image, then run `argus prof
 FROM ghcr.io/bxnlabs/argus-containers/profile:main@sha256:<digest>
 ```
 
+An image from before `netguard` guarded IPv6 won't start with IPv6 on. When you pin one, also set `net.ipv6.conf.all.disable_ipv6` back to `1`.
+
 To find digests, list the package's versions (each version's `name` is its digest):
 
 ```sh
@@ -256,19 +258,21 @@ tailscaled runs in TUN mode in `netguard`. The agent shares `netguard`'s network
 
 **DNS.** With its default `--accept-dns`, tailscaled rewrites `netguard`'s `/etc/resolv.conf` to use MagicDNS (100.100.100.100), and Docker gives the agent the same file. Short names, tailnet FQDNs and internet names all resolve in the agent with no `dns:` setting.
 
+**IPv6.** The stack has IPv6 inside the profile's tailnet only. The proxy needs it for Tailscale Services: a Service has an IPv4 and an IPv6 address, and tailscaled's proxy dials the IPv6 one. In a profile that sets `net.ipv6.conf.all.disable_ipv6: 1`, as this recipe used to, everything else works, but the proxy answers a CONNECT to a Service's name with a 500 (`cannot assign requested address`). To fix that, change the sysctl to `0` and run `argus profile up <name>`. A profile pinned to an older image must move to a newer one before it switches to `0`.
+
 **IP collisions.** Every tailnet draws addresses from 100.64.0.0/10, so a peer on the profile's tailnet can have the same `100.x` address as one on the host's. In the stack and through the proxy, that address means the profile's peer. Prefer MagicDNS names.
 
 ### Network guard
 
 Traffic from the stack also has an ordinary path through the Docker bridge and the host. The host routes its own tailnet's addresses out of its `tailscale0`, so without a guard, traffic from the stack to a `100.x` address the profile's tailnet doesn't have would reach the host's tailnet peers as the host.
 
-`netguard.sh` closes that path before it starts tailscaled. It adds an `unreachable` route for each prefix in `NETGUARD_TAILNET_PREFIXES` (default `100.64.0.0/10`) to the namespace's main routing table, and it requires IPv6 to be disabled. It re-adds the routes on every start, because each start gets a new namespace. tailscaled puts a route for each of the profile's peers into its own table 52, which the kernel consults before the main table. So the profile's peers are reachable, and every other tailnet address hits the guard. That holds for tailscaled's own connections too, so the published proxy can't reach the host's tailnet either.
+`netguard.sh` closes that path before it starts tailscaled. It adds an `unreachable` route for each prefix in `NETGUARD_TAILNET_PREFIXES` (default `100.64.0.0/10`) to the namespace's main routing table, and an `unreachable` default route for IPv6. It re-adds the routes on every start, because each start gets a new namespace. tailscaled puts its routes to the profile's tailnet into its own table 52, which the kernel consults before the main table. So the profile's peers are reachable, and every other tailnet address hits the guard. That holds for tailscaled's own connections too, so the published proxy can't reach the host's tailnet either.
 
 The agent's default capabilities do not include `NET_ADMIN`, so session processes cannot change the routes. The guard is not a security boundary: the agent is trusted, as it is on the host. The agent shares tailscaled's socket and is its operator, so it has full control of tailscaled: it can run `tailscale up`, `down` and `logout`, accept subnet routes, pick an exit node, or `serve`. Through those it can change the stack's routing without `NET_ADMIN`. `tailscale logout` also resets tailscaled's operator; `netguard` sets it back within about 5 seconds, so the agent can log in again without a restart.
 
 `netguard` needs only `NET_ADMIN` and `/dev/net/tun`. With tailscaled's default firewall backend, iptables, it would also need `NET_RAW`; `TS_DEBUG_FIREWALL_MODE: nftables` avoids that. `net.ipv4.conf.all.src_valid_mark` is set as a service sysctl because tailscaled can't set it inside a container.
 
-If the host accepts subnet routes from its tailnet, add those prefixes to `NETGUARD_TAILNET_PREFIXES`. The e2e preflight checks this.
+If the host accepts IPv4 subnet routes from its tailnet, add those prefixes to `NETGUARD_TAILNET_PREFIXES`. The e2e preflight checks this. IPv6 needs no list: the guard is a default route, so it blocks every IPv6 address the stack would otherwise reach through the host, the IPv6 internet included. It assumes the stack's Docker network is IPv4 only, which is Docker's default. On a Docker network with IPv6, the guard blocks connections that would use the IPv6 default route. Traffic using a more-specific route or a socket bound to `eth0` can still leave through the bridge.
 
 **If `netguard` restarts while the agent keeps running,** the agent stays in the old namespace with only `lo`. This fails closed: tailnet and internet are both cut, and no path to the host tailnet opens. `tailscale status` in the agent still looks healthy, because the socket reaches the new tailscaled. `argus profile up` and `docker compose up -d` do not repair a restart, because Compose leaves an unchanged running agent attached to the old namespace. Restart the agent: `docker compose -p argus-<name> restart agent` (with the variables Argus passes, as in [Updating a profile](#updating-a-profile)), or stop the profile's sessions and run `argus profile down <name>` and `argus profile up <name>`. After a *recreate* of `netguard`, the next `up` recreates the agent too.
 
@@ -327,7 +331,7 @@ e2e/tailnet-separation.sh --profile acme-test --host-peer 100.x.y.z \
 
 The run never pulls the target's image. It aborts with exit 2 when the image isn't local.
 
-The script prints one `PASS` or `FAIL` line per assertion (A1–A10). It exits 0 only when all pass, 1 when any fails, and 2 when it aborts before its assertions. It aborts in preflight if the host routes any tailnet prefix that the profile's `NETGUARD_TAILNET_PREFIXES` does not cover (accepted subnet routes, or an exit node). A8 restarts `netguard`, checks that the agent left in the old network namespace fails closed, then checks that Argus restarts that agent before the next `argus profile exec --compose`, which it does since bxnlabs/argus#241. An older node fails A8, as expected. A8 then recreates `netguard`. A10 logs the profile out and back in. Concurrent runs are not supported. Teardown logs both nodes out on every exit, reports its own failures, and does not change the exit status. If it cannot log the profile out of the test tailnet, the next run stops in preflight until you log the profile out yourself.
+The script prints one `PASS` or `FAIL` line per assertion (A1–A10). It exits 0 only when all pass, 1 when any fails, and 2 when it aborts before its assertions. It aborts in preflight if the host routes any IPv4 tailnet prefix that the profile's `NETGUARD_TAILNET_PREFIXES` does not cover (accepted subnet routes, or an exit node). A8 restarts `netguard`, checks that the agent left in the old network namespace fails closed, then checks that Argus restarts that agent before the next `argus profile exec --compose`, which it does since bxnlabs/argus#241. An older node fails A8, as expected. A8 then recreates `netguard`. A10 logs the profile out and back in. Concurrent runs are not supported. Teardown logs both nodes out on every exit, reports its own failures, and does not change the exit status. If it cannot log the profile out of the test tailnet, the next run stops in preflight until you log the profile out yourself.
 
 ### Testing a branch's image
 

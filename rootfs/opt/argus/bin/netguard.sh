@@ -5,12 +5,11 @@
 #
 # Traffic from the container reaches the host through the Docker bridge, and
 # the host routes its own tailnet's addresses out of its tailscale0. The guard
-# makes every tailnet prefix unreachable in the namespace and requires IPv6 to
-# be disabled (service sysctl net.ipv6.conf.all.disable_ipv6=1). tailscaled
-# then runs here in TUN mode. Its per-peer routes live in table 52, which is
-# looked up before the main table, so the profile's own tailnet peers stay
-# reachable while every other tailnet address hits the guard. This is not a
-# security boundary.
+# makes every IPv4 tailnet prefix unreachable in the namespace, and all of
+# IPv6. tailscaled then runs here in TUN mode. Its routes live in table 52,
+# which is looked up before the main table, so the profile's own tailnet stays
+# reachable, over IPv6 too, while every other tailnet address hits the guard.
+# This is not a security boundary.
 #
 # tailscaled also serves an HTTP and SOCKS5 proxy on port 1055 of the
 # container's bridge address, which the profile publishes on a loopback port
@@ -46,14 +45,14 @@ if ((${#prefixes[@]} == 0)); then
   exit 1
 fi
 
-ipv6_disabled() {
-  [[ $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null) == 1 ]]
-}
+# The IPv6 guard. Metric 1 puts it ahead of the default route Docker adds on a
+# network with IPv6. It can be added with IPv6 disabled, too.
+ipv6_guard=(unreachable default metric 1)
 
 guard_in_place() {
   local p
-  if ! ipv6_disabled; then
-    echo "netguard: IPv6 is not disabled" >&2
+  if [[ -z $(ip -6 route show type "${ipv6_guard[@]}") ]]; then
+    echo "netguard: no unreachable IPv6 default route" >&2
     return 1
   fi
   for p in "${prefixes[@]}"; do
@@ -106,17 +105,14 @@ if [[ ${1:-} == --check ]]; then
   exit
 fi
 
-if ! ipv6_disabled; then
-  echo "netguard: IPv6 is enabled; set sysctl net.ipv6.conf.all.disable_ipv6=1 on this service" >&2
-  exit 1
-fi
 # The namespace is new on every start, so the guard goes in every time, and
 # before tailscaled can open any connection.
 for p in "${prefixes[@]}"; do
   ip route replace unreachable "$p"
 done
+ip -6 route replace "${ipv6_guard[@]}"
 guard_in_place
-echo "netguard: ${prefixes[*]} unreachable; IPv6 disabled"
+echo "netguard: ${prefixes[*]} and all of IPv6 unreachable outside the profile's tailnet"
 
 # A root without DAC_OVERRIDE can't write a state directory another user owns,
 # and tailscaled would then keep its login only in memory, losing the node's
