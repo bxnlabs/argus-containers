@@ -167,9 +167,9 @@ check_size() {
 }
 
 # netguard_args: docker run arguments for netguard as a profile runs it: root,
-# only NET_ADMIN, the TUN device, IPv6 disabled, the nftables firewall.
+# only NET_ADMIN, the TUN device, IPv6 on, the nftables firewall.
 netguard_args=(--user root --cap-drop ALL --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun
-  --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv4.conf.all.src_valid_mark=1
+  --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv4.conf.all.src_valid_mark=1
   -e TS_DEBUG_FIREWALL_MODE=nftables)
 
 # The TUN device is the Docker host's. Every netguard check needs it, so a
@@ -279,6 +279,81 @@ check_netguard() {
     pass "netguard restores the guard after a restart"
   else
     fail "netguard healthcheck never passed after a restart"
+    docker logs --tail 20 "$cid"
+  fi
+  docker rm -f "$cid" >/dev/null
+}
+
+# ipv6_routes CID: print each IPv6 destination CID has a route to: a tailnet
+# address, one in another private range, as a subnet route would be, and a
+# public one, each also with the mark tailscaled puts on its own sockets.
+ipv6_routes() {
+  local dst mark out
+  for dst in fd7a:115c:a1e0::1 fd12:3456::1 2606:4700:4700::1111; do
+    for mark in "" "mark 0x80000"; do
+      # shellcheck disable=SC2086 # $mark is two words or none
+      if out=$(docker exec "$1" ip -6 route get $dst $mark 2>&1); then
+        echo "$out"
+      elif [[ $out != *unreachable* && $out != *"No route to host"* ]]; then
+        echo "ip -6 route get $dst $mark: $out"
+      fi
+    done
+  done
+}
+
+# On a Docker network with IPv6, the container has an IPv6 default route
+# through the host, which the guard must override.
+check_netguard_ipv6() {
+  local net=netguard-smoke-$RANDOM cid out
+  if ! out=$(docker network create --ipv6 "$net" 2>&1); then
+    fail "cannot create an IPv6 network: $out"
+    return
+  fi
+  cid=$(docker run -d --network "$net" "$image" sleep infinity)
+  out=$(ipv6_routes "$cid")
+  if (($(grep -c 'dev eth0' <<<"$out") == 6)); then
+    pass "control: without netguard, every IPv6 address routes through the host"
+  else
+    fail "control: without netguard, IPv6 should route through the host: $out"
+  fi
+  docker rm -f "$cid" >/dev/null
+
+  cid=$(docker run -d "${netguard_args[@]}" --network "$net" --entrypoint /opt/argus/bin/netguard.sh "$image")
+  if retry 20 docker exec "$cid" /opt/argus/bin/netguard.sh --check; then
+    pass "netguard is healthy on a network with IPv6"
+  else
+    fail "netguard never became healthy on a network with IPv6"
+    docker logs --tail 20 "$cid"
+  fi
+  out=$(ipv6_routes "$cid")
+  if [[ -z $out ]]; then
+    pass "netguard makes every IPv6 address unreachable"
+  else
+    fail "IPv6 routes past netguard: $out"
+  fi
+  if ! out=$(docker exec "$cid" ip -6 route del unreachable default metric 1 2>&1); then
+    fail "cannot delete the IPv6 guard route: $out"
+  elif out=$(docker exec "$cid" /opt/argus/bin/netguard.sh --check 2>&1); then
+    fail "the healthcheck passes without the IPv6 guard route"
+  elif [[ $out == *"no unreachable IPv6 default route"* ]]; then
+    pass "the healthcheck fails without the IPv6 guard route"
+  else
+    fail "the healthcheck without the IPv6 guard route: $out"
+  fi
+  docker rm -f "$cid" >/dev/null
+  docker network rm "$net" >/dev/null
+}
+
+# Profiles written before netguard guarded IPv6 turn it off.
+check_netguard_ipv6_disabled() {
+  local cid
+  cid=$(docker run -d "${netguard_args[@]}" --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+    --entrypoint /opt/argus/bin/netguard.sh "$image")
+  if retry 20 docker exec "$cid" /opt/argus/bin/netguard.sh --check &&
+    [[ $(docker exec "$cid" cat /proc/sys/net/ipv6/conf/all/disable_ipv6) == 1 ]]; then
+    pass "netguard is healthy with IPv6 disabled"
+  else
+    fail "netguard never became healthy with IPv6 disabled"
     docker logs --tail 20 "$cid"
   fi
   docker rm -f "$cid" >/dev/null
@@ -443,15 +518,12 @@ expect_netguard_exit() {
 check_netguard_fails_loudly() {
   local tun=(--device /dev/net/tun:/dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1)
   expect_netguard_exit "without NET_ADMIN" \
-    --user root --cap-drop ALL "${tun[@]}" --sysctl net.ipv6.conf.all.disable_ipv6=1
-  expect_netguard_exit "with IPv6 enabled" \
-    --user root --cap-drop ALL --cap-add NET_ADMIN "${tun[@]}" --sysctl net.ipv6.conf.all.disable_ipv6=0
+    --user root --cap-drop ALL "${tun[@]}"
   expect_netguard_exit "with a malformed prefix" \
-    --user root --cap-drop ALL --cap-add NET_ADMIN "${tun[@]}" --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+    --user root --cap-drop ALL --cap-add NET_ADMIN "${tun[@]}" \
     -e NETGUARD_TAILNET_PREFIXES=100.64.1.0/10
   expect_netguard_exit "without /dev/net/tun" \
-    --user root --cap-drop ALL --cap-add NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=1 \
-    --sysctl net.ipv4.conf.all.src_valid_mark=1
+    --user root --cap-drop ALL --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1
   # A state directory another user owns is unwritable to a root without
   # DAC_OVERRIDE, and tailscaled would fall back to an in-memory store.
   # volume-nocopy keeps Docker from copying the image's root-owned directory
@@ -459,7 +531,7 @@ check_netguard_fails_loudly() {
   local vol=netguard-smoke-state-$RANDOM
   docker run --rm -v "$vol:/s" "$image" sh -c 'chown 12345:12345 /s && chmod 0700 /s'
   expect_netguard_exit "with a state directory it cannot write" \
-    --user root --cap-drop ALL --cap-add NET_ADMIN "${tun[@]}" --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+    --user root --cap-drop ALL --cap-add NET_ADMIN "${tun[@]}" \
     --mount "type=volume,src=$vol,dst=/var/lib/tailscale,volume-nocopy"
   docker volume rm -f "$vol" >/dev/null
 }
@@ -467,8 +539,8 @@ check_netguard_fails_loudly() {
 checks=(check_identity check_runtime_dirs check_no_agent_proxy check_net_tools check_perl_socket check_agent_idle
   check_dropped check_size)
 if check_tun; then
-  checks+=(check_netguard check_netguard_no_operator check_netguard_operator_health check_netguard_restores_operator
-    check_netguard_fails_loudly)
+  checks+=(check_netguard check_netguard_ipv6 check_netguard_ipv6_disabled check_netguard_no_operator
+    check_netguard_operator_health check_netguard_restores_operator check_netguard_fails_loudly)
 fi
 for c in "${checks[@]}"; do "$c"; done
 

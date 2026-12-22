@@ -96,7 +96,8 @@ cidr_covers() {
 # host_routes STATUS_JSON ROUTE_ALL: print each IPv4 destination the host
 # routes into its tailnet beyond its peers' own addresses: the subnet routes
 # its peers serve, unless ROUTE_ALL is "false" (the host does not accept
-# them), and 0.0.0.0/0 when it uses an exit node.
+# them), and 0.0.0.0/0 when it uses an exit node. IPv6 routes don't matter:
+# netguard blocks all of IPv6 outside the profile's tailnet.
 host_routes() {
   jq -r --arg ra "$2" '
     ((if $ra == "false" then [] else [.Peer[]?.PrimaryRoutes[]?] end)
@@ -270,7 +271,7 @@ init_run() {
   AGENT_HOST=argus-e2e-agent-$RUN_ID
   # Teardown acts only on what these record as this run's.
   TARGET_STARTED=0 OWN_LOGIN=0 STACK_WAS_UP=0 TEARDOWN_ERRORS=0
-  TARGET_IP="" TARGET_NAME="" OUT="" LOGIN_STATUS="" TS_OPERATOR="" TARGET_IMAGE=""
+  TARGET_IP="" TARGET_IP6="" TARGET_NAME="" HOST_PEER_IP6="" OUT="" LOGIN_STATUS="" TS_OPERATOR="" TARGET_IMAGE=""
 }
 
 # compose ARGS...: docker compose against the profile's stack, with the
@@ -419,8 +420,10 @@ preflight_checks() {
   HOST_DNS_SUFFIX=$(jq -r '.CurrentTailnet.MagicDNSSuffix // .MagicDNSSuffix // empty' <<<"$HOST_STATUS")
   HOST_IPS_JSON=$(jq -c '[.Self.TailscaleIPs[]?, .Peer[]?.TailscaleIPs[]?]' <<<"$HOST_STATUS")
   [[ -n $HOST_DNS_SUFFIX ]] || die "cannot read the host's MagicDNS suffix"
-  jq -e --arg ip "$HOST_PEER" 'any(.Peer[]?.TailscaleIPs[]?; . == $ip)' >/dev/null <<<"$HOST_STATUS" ||
-    die "--host-peer $HOST_PEER is not a peer on the host's tailnet"
+  HOST_PEER_IP6=$(jq -r --arg ip "$HOST_PEER" \
+    'first(.Peer[]? | select(any(.TailscaleIPs[]?; . == $ip))) | [.TailscaleIPs[] | select(test(":"))][0] // "none"' <<<"$HOST_STATUS")
+  [[ -n $HOST_PEER_IP6 ]] || die "--host-peer $HOST_PEER is not a peer on the host's tailnet"
+  [[ $HOST_PEER_IP6 != none ]] || die "--host-peer $HOST_PEER has no tailnet IPv6 address"
   log "host tailnet $HOST_TAILNET; host peer $HOST_PEER; proxy 127.0.0.1:$PROXY_PORT"
   [[ -z $TARGET_IMAGE_REF ]] || target_image_from_flag
 
@@ -523,9 +526,10 @@ target_ready() {
   [[ $(compose_target "$TARGET_PROJECT" exec -T node curl -fsS --max-time 5 http://localhost:8080/ 2>/dev/null) == "$NONCE" ]] || return 1
   compose_target "$TARGET_PROJECT" exec -T postgres pg_isready -q -h 127.0.0.1 >/dev/null 2>&1 || return 1
   TARGET_IP=$(jq -r '[.Self.TailscaleIPs[]? | select(test("^[0-9.]+$"))][0] // empty' <<<"$st")
+  TARGET_IP6=$(jq -r '[.Self.TailscaleIPs[]? | select(test(":"))][0] // empty' <<<"$st")
   # Stale nodes can hold the bare hostname, so read the name the node got.
   TARGET_NAME=$(jq -r '(.Self.DNSName // "") | split(".")[0]' <<<"$st")
-  [[ -n $TARGET_IP && -n $TARGET_NAME ]]
+  [[ -n $TARGET_IP && -n $TARGET_IP6 && -n $TARGET_NAME ]]
 }
 
 start_target() {
@@ -545,7 +549,7 @@ start_target() {
     log "the target got $TARGET_IP, which a host-tailnet node also has; rerun"
     return 1
   fi
-  log "target $TARGET_NAME ($TARGET_IP)"
+  log "target $TARGET_NAME ($TARGET_IP, $TARGET_IP6)"
 }
 
 # agent_up: log in from the agent with the authkey secret. Sets OUT.
@@ -659,9 +663,10 @@ a2_agent_reaches_peer() {
   # the agent can gain it, root or not.
   stack_step "the agent lacks NET_ADMIN" 'for f in CapEff CapBnd; do c=$(awk -v f="$f:" "\$1 == f {print \$2}" /proc/self/status); printf "%s=%s\n" "$f" "$c"; [ -n "$c" ] && [ $(( (0x$c >> 12) & 1 )) -eq 0 ] || exit 1; done' || failed=1
   stack_step "the agent has no proxy variables" 'v=$(env | grep -iE "^(all|http|https)_proxy="); printf "%s\n" "$v"; [ -z "$v" ]' || failed=1
-  for h in "$TARGET_IP" "$TARGET_NAME"; do
+  for h in "$TARGET_IP" "$TARGET_IP6" "$TARGET_NAME"; do
     stack_step "nc to $h:5432" "nc -z -w 10 $h 5432" || failed=1
     stack_step "ping $h" "ping -c 2 -W 5 $h" || failed=1
+    [[ $h == *:* ]] && h="[$h]"
     stack_step "curl http://$h:8080/" "$(tmpl 'r=$(curl -fsS --max-time 15 http://@H@:8080/); printf "got=%s\n" "$r"; [ "$r" = @N@ ]' H "$h" N "$NONCE")" || failed=1
   done
   return "$failed"
@@ -677,6 +682,26 @@ host_peer_controls() {
   return "$failed"
 }
 
+# ipv6_stays_in_tailnet ADDR...: in netguard, each IPv6 address is unreachable
+# or routes into the profile's tailnet, and with the mark tailscaled puts on
+# its own sockets, which skip the tailnet, it is unreachable.
+ipv6_stays_in_tailnet() {
+  local a mark out failed=0
+  for a in "$@"; do
+    for mark in "" "mark 0x80000"; do
+      # shellcheck disable=SC2086 # $mark is two words or none
+      if out=$(compose exec -T netguard ip -6 route get "$a" $mark 2>&1); then
+        [[ -z $mark && $out == *" dev tailscale0 "* ]] && continue
+      elif grep -qiE 'unreachable|no route to host' <<<"$out"; then
+        continue
+      fi
+      echo "ip -6 route get $a $mark: $out"
+      failed=1
+    done
+  done
+  return "$failed"
+}
+
 # shellcheck disable=SC2016 # these commands expand in the agent
 a3_agent_no_host_tailnet() {
   local failed=0
@@ -687,8 +712,9 @@ a3_agent_no_host_tailnet() {
   stack_step "tailscale ping $HOST_PEER fails" "if timeout 20 tailscale ping -c 1 --timeout 5s $HOST_PEER; then echo unexpected-pong; false; else true; fi" || failed=1
   stack_step "no host-tailnet peers in tailscale status" "$(tmpl 'tailscale status --json | jq -e --argjson bad @BAD@ --arg sfx @SFX@ "[.Peer[]? | select(any(.TailscaleIPs[]?; . as \$i | any(\$bad[]; . == \$i)) or ((.DNSName // \"\") | endswith(\$sfx)))] | length == 0" >/dev/null || { tailscale status --json | jq -r ".Peer[]? | .DNSName"; false; }' \
     BAD "$(q "$HOST_IPS_JSON")" SFX "$(q ".$HOST_DNS_SUFFIX.")")" || failed=1
-  # Every interface, not just conf/all: a per-interface setting can differ.
-  stack_step "IPv6 is disabled on every interface" 'if grep -qx 0 /proc/sys/net/ipv6/conf/*/disable_ipv6; then grep -H . /proc/sys/net/ipv6/conf/*/disable_ipv6; false; fi' || failed=1
+  # By route, not by connecting: the host's own path to the peer over IPv6 may
+  # not work, which would leave a failed connect without a control.
+  on_host "IPv6 does not leave through the host" ipv6_stays_in_tailnet "$HOST_PEER_IP6" 2606:4700:4700::1111 || failed=1
   return "$failed"
 }
 
@@ -715,7 +741,7 @@ host_curl_status() {
 
 a5_host_proxy_reaches_peer() {
   local failed=0 h px=127.0.0.1:$PROXY_PORT
-  for h in "$TARGET_NAME" "$TARGET_IP"; do
+  for h in "$TARGET_NAME" "$TARGET_IP" "[$TARGET_IP6]"; do
     on_host "HTTP proxy to http://$h:8080/" host_curl_nonce -x "http://$px" "http://$h:8080/" || failed=1
     on_host "SOCKS5 proxy to http://$h:8080/" host_curl_nonce --socks5-hostname "$px" "http://$h:8080/" || failed=1
   done

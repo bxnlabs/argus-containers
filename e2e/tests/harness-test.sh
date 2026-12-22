@@ -70,6 +70,26 @@ eq "host routes: not accepted" "" "$(host_routes "$st" false)"
 eq "host routes: exit node" $'10.254.10.1/32\n0.0.0.0/0' "$(host_routes '{"ExitNodeStatus":{"ID":"x"},"Peer":{"a":{"PrimaryRoutes":["10.254.10.1/32"]}}}' true)"
 eq "host routes: none" "" "$(host_routes '{"Peer":{}}' true)"
 
+# ipv6_stays_in_tailnet passes when an address is unreachable or routes to
+# tailscale0, but a marked lookup, tailscaled's own, must be unreachable.
+for case in guarded:0 tailnet:0 bridge:1 marked-bridge:1 marked-tailnet:1 broken:1; do
+  MODE=${case%%:*} bash -c '
+    . "$1"
+    compose() {
+      local where=unreachable
+      case "$MODE:$*" in
+        tailnet:*mark* | marked-bridge:*2606:* ) ;;
+        marked-bridge:*mark* | bridge:*) where=eth0 ;;
+        marked-tailnet:* | tailnet:*) where=tailscale0 ;;
+        broken:*) echo "service \"netguard\" is not running"; return 1 ;;
+      esac
+      [[ $where == unreachable ]] && { echo "RTNETLINK answers: No route to host"; return 2; }
+      echo "fd7a:115c:a1e0::9 from :: dev $where table 52 src fd7a:115c:a1e0::2 metric 1024"
+    }
+    ipv6_stays_in_tailnet fd7a:115c:a1e0::9 2606:4700:4700::1111' _ "$here/../tailnet-separation.sh" >/dev/null
+  eq "ipv6 stays in tailnet: ${case%%:*}" "${case#*:}" "$?"
+done
+
 # classify_login: the second argument is the host's tailnet.
 eq "login: logged out" logged-out "$(classify_login '{"BackendState":"NeedsLogin","Self":{"HostName":"prime"}}' host.example)"
 eq "login: abandoned e2e" e2e "$(classify_login '{"BackendState":"Running","CurrentTailnet":{"Name":"e2e.example"},"Self":{"HostName":"argus-e2e-agent-1a2b3c4d"}}' host.example)"
