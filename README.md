@@ -201,6 +201,8 @@ Pin the profile's `FROM` to the digest of an earlier image, then run `argus prof
 FROM ghcr.io/bxnlabs/argus-containers/profile:main@sha256:<digest>
 ```
 
+An image from before `netguard` guarded IPv6 won't start with IPv6 on. When you pin one, also set `net.ipv6.conf.all.disable_ipv6` back to `1`.
+
 To find digests, list the package's versions (each version's `name` is its digest):
 
 ```sh
@@ -256,7 +258,7 @@ tailscaled runs in TUN mode in `netguard`. The agent shares `netguard`'s network
 
 **DNS.** With its default `--accept-dns`, tailscaled rewrites `netguard`'s `/etc/resolv.conf` to use MagicDNS (100.100.100.100), and Docker gives the agent the same file. Short names, tailnet FQDNs and internet names all resolve in the agent with no `dns:` setting.
 
-**IPv6.** The stack has IPv6 inside the profile's tailnet only. The proxy needs it for Tailscale Services: a Service has an IPv4 and an IPv6 address, and tailscaled's proxy dials the IPv6 one. In a profile that sets `net.ipv6.conf.all.disable_ipv6: 1`, as this recipe used to, everything else works, but the proxy answers a CONNECT to a Service's name with a 500 (`cannot assign requested address`). To fix that, change the sysctl to `0` and run `argus profile up <name>`.
+**IPv6.** The stack has IPv6 inside the profile's tailnet only. The proxy needs it for Tailscale Services: a Service has an IPv4 and an IPv6 address, and tailscaled's proxy dials the IPv6 one. In a profile that sets `net.ipv6.conf.all.disable_ipv6: 1`, as this recipe used to, everything else works, but the proxy answers a CONNECT to a Service's name with a 500 (`cannot assign requested address`). To fix that, change the sysctl to `0` and run `argus profile up <name>`. A profile pinned to an older image must move to a newer one before it switches to `0`.
 
 **IP collisions.** Every tailnet draws addresses from 100.64.0.0/10, so a peer on the profile's tailnet can have the same `100.x` address as one on the host's. In the stack and through the proxy, that address means the profile's peer. Prefer MagicDNS names.
 
